@@ -372,6 +372,24 @@ def fetch_epic_free() -> list[dict]:
     return [row for _, row in active_rows + upcoming_rows]
 
 
+# 英文按完整单词匹配（Demon / Democracy 不算）。用 ASCII 边界而不是 \b：
+# \b 把汉字也当单词字符，会漏掉“Demo版”。
+# 中文没有词边界，只认明确的版本后缀，避免误伤“压力测试模拟器”“图灵测试”。
+_TRIAL_RE = re.compile(
+    r"(?<![a-z0-9])(?:demo|playtest)(?![a-z])"
+    r"|试玩版|试玩\W*$"
+    r"|测试[版服]"
+    r"|(?:封闭|公开|内部|删档|不删档|技术|抢先|内|公|beta|alpha)\s*测试\W*$"
+    r"|[\s\-—–:：(（\[【]测试\W*$",
+    re.I,
+)
+
+
+def is_trial_name(name: str) -> bool:
+    """名字是否表明这是 Demo / 试玩版 / 测试版，而不是正式游戏。"""
+    return bool(_TRIAL_RE.search(name))
+
+
 def fetch_new_releases() -> list[dict]:
     """新品上架：按上架时间排序的最新游戏（50 条，含类型/发售日期/价格）。"""
     rows = fetch_search(sort="Released_DESC")
@@ -379,11 +397,12 @@ def fetch_new_releases() -> list[dict]:
     for it in rows:
         if not it["price"]["final"]:
             continue
-        low = it["name"].lower()
-        if "demo" in low or "playtest" in low or "试玩" in it["name"] or "测试" in it["name"]:
-            continue  # 过滤 Demo / 试玩版
+        if is_trial_name(it["name"]):
+            continue
         out.append(it)
     return out[:30]
+
+
 def fetch_most_played() -> list[dict]:
     r = _get_backoff(f"{STEAM_API}/ISteamChartsService/GetMostPlayedGames/v1/")
     return r.json()["response"]["ranks"]
