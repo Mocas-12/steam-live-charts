@@ -141,36 +141,50 @@ def board_response(entry: CacheEntry, ttl: int, items=None) -> dict:
     return {"meta": metadata, "items": values}
 
 
+async def check_free_to_keep(notified: set) -> set:
+    """检查一次限时免费榜，推送尚未提醒过的游戏；返回新的已提醒集合。
+
+    已结束的活动会移出集合，同一款以后再次免费仍会提醒；
+    推送失败的不计入集合，下一轮重试。
+    """
+    items = await search_cache.get(
+        "free_to_keep", to_thread(steamdata.fetch_free_to_keep)
+    )
+    still_free = notified & {it["appid"] for it in items}
+    fresh = [it for it in items if it["appid"] not in notified]
+    if not fresh:
+        return still_free
+    names = "、".join(
+        f"{it['name']}（原价 {it['price'].get('original') or '未知'}）"
+        for it in fresh[:5]
+    )
+    if len(fresh) > 5:
+        names += f" 等 {len(fresh)} 款"
+    if await notify_ntfy("Steam 限时免费入库", f"🎁 现在可免费入库：{names}"):
+        return still_free | {it["appid"] for it in fresh}
+    return still_free
+
+
 async def ftk_watchdog():
-    """每 5 分钟看一眼限时免费榜（走同一份 TTL 缓存），空 -> 非空跳变时推送。"""
-    last_empty = True
+    """每 5 分钟看一眼限时免费榜（走同一份 TTL 缓存），出现新游戏时推送。"""
+    notified: set = set()
     while True:
         try:
-            items = await search_cache.get(
-                "free_to_keep", to_thread(steamdata.fetch_free_to_keep)
-            )
-            empty = not items
-            if last_empty and not empty:
-                names = "、".join(
-                    f"{it['name']}（原价 {it['price'].get('original') or '未知'}）"
-                    for it in items[:5]
-                )
-                if len(items) > 5:
-                    names += f" 等 {len(items)} 款"
-                await notify_ntfy("Steam 限时免费入库", f"🎁 现在可免费入库：{names}")
-            last_empty = empty
+            notified = await check_free_to_keep(notified)
         except Exception as e:
             log.warning("限时免费看门狗: %s", e)
         await asyncio.sleep(FTK_POLL_SECONDS)
 
 
-async def notify_ntfy(title: str, body: str) -> None:
-    if not NTFY_TOPIC:  # 留空 = 关闭推送（空 topic POST 到 ntfy.sh 根路径只会 400）
-        return
+async def notify_ntfy(title: str, body: str) -> bool:
+    """推送一条通知；返回 False 表示发送失败、需要重试。"""
+    if not NTFY_TOPIC:  # 留空 = 关闭推送，没有可重试的内容
+        return True
 
     def _post():
+        # JSON 格式必须发到根地址，主题写在正文里；发到 /<topic> 会把整段 JSON 当成消息文本。
         return httpx.post(
-            f"https://ntfy.sh/{NTFY_TOPIC}",
+            "https://ntfy.sh/",
             json={"topic": NTFY_TOPIC, "title": title, "message": body, "tags": ["gift"]},
             timeout=15,
         )
@@ -179,8 +193,10 @@ async def notify_ntfy(title: str, body: str) -> None:
         r = await asyncio.to_thread(_post)
         r.raise_for_status()
         log.info("ntfy 推送成功: %s", title)
+        return True
     except Exception as e:
         log.warning("ntfy 推送失败: %s", e)
+        return False
 
 
 def to_thread(fn, *args):
